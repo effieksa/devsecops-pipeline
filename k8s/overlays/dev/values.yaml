@@ -1,0 +1,35 @@
+# =============================================================================
+# Dev Environment — Helm Values Override
+# Minimal replicas, lower resources, relaxed probes for faster startup
+# =============================================================================
+
+replicaCount: 1
+
+image:
+  tag: "REPLACED_BY_PIPELINE"
+
+resources:
+  requests:
+    cpu: "100m"
+    memory: "256Mi"
+  limits:
+    cpu: "500m"
+    memory: "768Mi"
+
+autoscaling:
+  enabled: false               # No autoscaling in dev
+
+podDisruptionBudget:
+  enabled: false               # No PDB in dev
+
+env:
+  APP_ENV: "dev"
+  SPRING_PROFILES_ACTIVE: "dev"
+
+ingress:
+  hosts:
+    - host: api.dev.internal
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []                      # No TLS in dev (internal only)

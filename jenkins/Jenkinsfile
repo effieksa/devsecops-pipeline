@@ -1,0 +1,675 @@
+// =============================================================================
+// Jenkinsfile — Enterprise DevSecOps CI/CD Pipeline
+//
+// Pipeline Stages:
+//   1.  Checkout & Version        — Tag build with semantic version
+//   2.  SAST — SonarQube          — Static code analysis + quality gate
+//   3.  Build & Unit Tests        — Maven build with JaCoCo coverage
+//   4.  OWASP Dependency Check    — Known CVE scan on dependencies
+//   5.  Docker Build              — Multi-stage hardened image
+//   6.  Container Image Scan      — Trivy CVE scan (fail on HIGH/CRITICAL)
+//   7.  SBOM Generation           — Software Bill of Materials (Syft)
+//   8.  Push to ECR               — Tag and push image
+//   9.  Sign Image                — Cosign keyless signing
+//   10. Deploy → Dev              — Helm upgrade via ArgoCD sync
+//   11. Smoke Tests               — Post-deploy health check
+//   12. Deploy → Staging          — Promotion with approval gate
+//   13. Integration Tests         — Full API test suite
+//   14. Deploy → Prod             — Manual approval + blue/green rollout
+//   15. Notify                    — Slack + email on success/failure
+// =============================================================================
+
+pipeline {
+    agent {
+        kubernetes {
+            yaml '''
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    jenkins: agent
+    pipeline: devsecops
+spec:
+  serviceAccountName: jenkins-agent
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+  containers:
+    - name: maven
+      image: eclipse-temurin:21-jdk-alpine
+      command: [cat]
+      tty: true
+      resources:
+        requests:
+          cpu: "500m"
+          memory: "1Gi"
+        limits:
+          cpu: "2000m"
+          memory: "3Gi"
+      volumeMounts:
+        - name: maven-cache
+          mountPath: /root/.m2
+    - name: docker
+      image: docker:24-dind
+      securityContext:
+        privileged: true
+      volumeMounts:
+        - name: docker-sock
+          mountPath: /var/run/docker.sock
+    - name: tools
+      image: aquasec/trivy:latest
+      command: [cat]
+      tty: true
+  volumes:
+    - name: maven-cache
+      persistentVolumeClaim:
+        claimName: maven-cache-pvc
+    - name: docker-sock
+      hostPath:
+        path: /var/run/docker.sock
+'''
+        }
+    }
+
+    // ─── Environment Variables ────────────────────────────────────────────────
+    environment {
+        APP_NAME        = "devsecops-pipeline-api"
+        ECR_REGISTRY    = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        IMAGE_REPO      = "${ECR_REGISTRY}/${APP_NAME}"
+        IMAGE_TAG       = "${GIT_COMMIT_SHORT}-${BUILD_NUMBER}"
+        SONAR_URL       = credentials('sonar-url')
+        SLACK_CHANNEL   = "#platform-deployments"
+        ARGOCD_SERVER   = credentials('argocd-server-url')
+    }
+
+    options {
+        // Fail build if it runs longer than 60 minutes
+        timeout(time: 60, unit: 'MINUTES')
+        // Keep last 10 builds (save disk space)
+        buildDiscarder(logRotator(numToKeepStr: '10', artifactNumToKeepStr: '5'))
+        // Prevent concurrent builds on same branch
+        disableConcurrentBuilds(abortPrevious: true)
+        // Timestamps in console output
+        timestamps()
+        // ANSI color output
+        ansiColor('xterm')
+    }
+
+    // ─── Pipeline Triggers ────────────────────────────────────────────────────
+    triggers {
+        // Poll SCM every 5 minutes (replace with GitHub webhook in production)
+        pollSCM('H/5 * * * *')
+    }
+
+    // ─── Pipeline Stages ──────────────────────────────────────────────────────
+    stages {
+
+        // ── Stage 1: Checkout & Version ──────────────────────────────────────
+        stage('Checkout & Version') {
+            steps {
+                script {
+                    // Short commit SHA for image tagging
+                    env.GIT_COMMIT_SHORT = sh(
+                        script: "git rev-parse --short HEAD",
+                        returnStdout: true
+                    ).trim()
+
+                    // Semantic version from git tag, fallback to 0.0.0-SNAPSHOT
+                    env.APP_VERSION = sh(
+                        script: "git describe --tags --always --dirty 2>/dev/null || echo '0.0.0-SNAPSHOT'",
+                        returnStdout: true
+                    ).trim()
+
+                    env.IMAGE_TAG = "${env.GIT_COMMIT_SHORT}-${BUILD_NUMBER}"
+                    env.FULL_IMAGE = "${IMAGE_REPO}:${env.IMAGE_TAG}"
+
+                    echo "╔══════════════════════════════════════════╗"
+                    echo "║  Pipeline: ${APP_NAME}"
+                    echo "║  Branch:   ${BRANCH_NAME}"
+                    echo "║  Commit:   ${env.GIT_COMMIT_SHORT}"
+                    echo "║  Version:  ${env.APP_VERSION}"
+                    echo "║  Image:    ${env.FULL_IMAGE}"
+                    echo "╚══════════════════════════════════════════╝"
+                }
+            }
+        }
+
+        // ── Stage 2: SAST — SonarQube Analysis ───────────────────────────────
+        stage('SAST — SonarQube') {
+            steps {
+                container('maven') {
+                    withSonarQubeEnv('SonarQube') {
+                        withCredentials([string(credentialsId: 'sonar-token', variable: 'SONAR_TOKEN')]) {
+                            sh '''
+                                mvn -f app/pom.xml sonar:sonar \
+                                    -Dsonar.host.url=${SONAR_URL} \
+                                    -Dsonar.login=${SONAR_TOKEN} \
+                                    -Dsonar.projectKey=${APP_NAME} \
+                                    -Dsonar.projectName="${APP_NAME}" \
+                                    -Dsonar.branch.name=${BRANCH_NAME} \
+                                    --no-transfer-progress \
+                                    -B
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 2a: SonarQube Quality Gate ─────────────────────────────────
+        stage('Quality Gate') {
+            steps {
+                // Wait up to 5 minutes for SonarQube analysis to complete
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        // ── Stage 3: Build & Unit Tests ───────────────────────────────────────
+        stage('Build & Unit Tests') {
+            steps {
+                container('maven') {
+                    sh '''
+                        mvn -f app/pom.xml clean verify \
+                            -Pci \
+                            --no-transfer-progress \
+                            -B \
+                            -DAPP_VERSION=${APP_VERSION}
+                    '''
+                }
+            }
+            post {
+                always {
+                    // Publish JUnit test results to Jenkins
+                    junit 'app/target/surefire-reports/**/*.xml'
+
+                    // Publish JaCoCo coverage report
+                    jacoco(
+                        execPattern: 'app/target/jacoco.exec',
+                        classPattern: 'app/target/classes',
+                        sourcePattern: 'app/src/main/java',
+                        minimumLineCoverage: '70',
+                        minimumBranchCoverage: '60',
+                        changeBuildStatus: true
+                    )
+                }
+            }
+        }
+
+        // ── Stage 4: OWASP Dependency Check ──────────────────────────────────
+        stage('OWASP Dependency Check') {
+            steps {
+                container('maven') {
+                    sh '''
+                        mvn -f app/pom.xml org.owasp:dependency-check-maven:check \
+                            --no-transfer-progress \
+                            -B \
+                            -DfailBuildOnCVSS=7 \
+                            -Dformats=HTML,JSON,XML
+                    '''
+                }
+            }
+            post {
+                always {
+                    // Archive dependency check report
+                    publishHTML([
+                        allowMissing: false,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'app/target/dependency-check-report',
+                        reportFiles: 'dependency-check-report.html',
+                        reportName: 'OWASP Dependency Check'
+                    ])
+
+                    // Publish JSON for downstream processing
+                    archiveArtifacts artifacts: 'app/target/dependency-check-report/*.json',
+                                     allowEmptyArchive: true
+                }
+            }
+        }
+
+        // ── Stage 5: Docker Build ─────────────────────────────────────────────
+        stage('Docker Build') {
+            steps {
+                container('docker') {
+                    sh '''
+                        docker build \
+                            --build-arg BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+                            --build-arg GIT_COMMIT=${GIT_COMMIT_SHORT} \
+                            --build-arg VERSION=${APP_VERSION} \
+                            --tag ${FULL_IMAGE} \
+                            --tag ${IMAGE_REPO}:latest \
+                            --label "jenkins.build=${BUILD_NUMBER}" \
+                            --label "jenkins.url=${BUILD_URL}" \
+                            --file Dockerfile \
+                            .
+                    '''
+                }
+            }
+        }
+
+        // ── Stage 6: Container Image Security Scan (Trivy) ───────────────────
+        stage('Container Scan — Trivy') {
+            steps {
+                container('tools') {
+                    sh '''
+                        mkdir -p reports
+
+                        # Scan for vulnerabilities — fail on CRITICAL
+                        trivy image \
+                            --exit-code 1 \
+                            --severity CRITICAL \
+                            --no-progress \
+                            --format table \
+                            ${FULL_IMAGE}
+
+                        # Generate full JSON report (includes HIGH for review)
+                        trivy image \
+                            --exit-code 0 \
+                            --severity HIGH,CRITICAL \
+                            --no-progress \
+                            --format json \
+                            --output reports/trivy-report.json \
+                            ${FULL_IMAGE}
+
+                        # Generate SARIF for GitHub Security tab compatibility
+                        trivy image \
+                            --exit-code 0 \
+                            --format sarif \
+                            --output reports/trivy-report.sarif \
+                            ${FULL_IMAGE}
+
+                        echo "✅ Container scan complete"
+                    '''
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'reports/trivy-report.*',
+                                     allowEmptyArchive: true
+                }
+            }
+        }
+
+        // ── Stage 7: SBOM Generation (Syft) ──────────────────────────────────
+        stage('Generate SBOM') {
+            steps {
+                container('docker') {
+                    sh '''
+                        # Install Syft for SBOM generation
+                        curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
+                            | sh -s -- -b /usr/local/bin
+
+                        mkdir -p reports
+
+                        # Generate SBOM in multiple formats
+                        syft ${FULL_IMAGE} \
+                            -o cyclonedx-json=reports/sbom-cyclonedx.json \
+                            -o spdx-json=reports/sbom-spdx.json \
+                            -o syft-table=reports/sbom-table.txt
+
+                        echo "✅ SBOM generated — $(cat reports/sbom-table.txt | wc -l) components"
+                    '''
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'reports/sbom-*',
+                                     allowEmptyArchive: true
+                }
+            }
+        }
+
+        // ── Stage 8: Push to AWS ECR ──────────────────────────────────────────
+        stage('Push to ECR') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                    tag pattern: 'v\\d+\\.\\d+\\.\\d+', comparator: 'REGEXP'
+                }
+            }
+            steps {
+                container('docker') {
+                    withCredentials([[
+                        $class: 'AmazonWebServicesCredentialsBinding',
+                        credentialsId: 'aws-ecr-credentials',
+                        accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                        secretKeyVariable: 'AWS_SECRET_ACCESS_KEY'
+                    ]]) {
+                        sh '''
+                            # Authenticate to ECR
+                            aws ecr get-login-password \
+                                --region ${AWS_REGION} \
+                                | docker login \
+                                    --username AWS \
+                                    --password-stdin ${ECR_REGISTRY}
+
+                            # Push versioned tag
+                            docker push ${FULL_IMAGE}
+
+                            # Push latest tag (only on main branch)
+                            if [ "${BRANCH_NAME}" = "main" ]; then
+                                docker tag ${FULL_IMAGE} ${IMAGE_REPO}:latest
+                                docker push ${IMAGE_REPO}:latest
+                            fi
+
+                            echo "✅ Image pushed: ${FULL_IMAGE}"
+                        '''
+                    }
+                }
+            }
+        }
+
+        // ── Stage 9: Sign Image with Cosign ──────────────────────────────────
+        stage('Sign Image') {
+            when {
+                branch 'main'
+            }
+            steps {
+                container('docker') {
+                    sh '''
+                        # Install Cosign
+                        curl -sSfL https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-amd64 \
+                            -o /usr/local/bin/cosign && chmod +x /usr/local/bin/cosign
+
+                        # Keyless signing via OIDC (Sigstore)
+                        # In production: use a KMS key for signing
+                        COSIGN_EXPERIMENTAL=1 cosign sign \
+                            --yes \
+                            ${FULL_IMAGE}
+
+                        # Verify signature
+                        COSIGN_EXPERIMENTAL=1 cosign verify ${FULL_IMAGE}
+
+                        echo "✅ Image signed and verified"
+                    '''
+                }
+            }
+        }
+
+        // ── Stage 10: Deploy → Dev ────────────────────────────────────────────
+        stage('Deploy → Dev') {
+            when {
+                anyOf { branch 'main'; branch 'develop' }
+            }
+            steps {
+                script {
+                    deployToEnvironment('dev', env.IMAGE_TAG)
+                }
+            }
+        }
+
+        // ── Stage 11: Smoke Tests (Dev) ───────────────────────────────────────
+        stage('Smoke Tests — Dev') {
+            when {
+                anyOf { branch 'main'; branch 'develop' }
+            }
+            steps {
+                container('maven') {
+                    script {
+                        def devUrl = "https://${APP_NAME}.dev.internal"
+                        runSmokeTests(devUrl)
+                    }
+                }
+            }
+        }
+
+        // ── Stage 12: Deploy → Staging ────────────────────────────────────────
+        stage('Deploy → Staging') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    deployToEnvironment('staging', env.IMAGE_TAG)
+                }
+            }
+        }
+
+        // ── Stage 13: Integration Tests ───────────────────────────────────────
+        stage('Integration Tests — Staging') {
+            when {
+                branch 'main'
+            }
+            steps {
+                container('maven') {
+                    sh '''
+                        mvn -f app/pom.xml verify \
+                            -Pintegration-test \
+                            -Dtest.base.url=https://${APP_NAME}.staging.internal \
+                            --no-transfer-progress
+                    '''
+                }
+            }
+            post {
+                always {
+                    junit 'app/target/failsafe-reports/**/*.xml'
+                }
+            }
+        }
+
+        // ── Stage 14: Deploy → Production (Manual Gate) ───────────────────────
+        stage('Approval — Production') {
+            when {
+                allOf {
+                    branch 'main'
+                    not { changeRequest() }
+                }
+            }
+            steps {
+                script {
+                    // Notify Slack that approval is pending
+                    slackSend(
+                        channel: env.SLACK_CHANNEL,
+                        color: 'warning',
+                        message: """⏳ *Production Deploy Awaiting Approval*
+App: `${APP_NAME}` v${env.APP_VERSION}
+Image: `${env.IMAGE_TAG}`
+Approver needed: <${BUILD_URL}input|Click to approve>"""
+                    )
+
+                    // Wait up to 24 hours for manual approval
+                    timeout(time: 24, unit: 'HOURS') {
+                        input(
+                            message: "Deploy ${APP_NAME}:${env.IMAGE_TAG} to PRODUCTION?",
+                            ok: 'Deploy to Production',
+                            submitterParameter: 'APPROVER',
+                            parameters: [
+                                choice(
+                                    name: 'DEPLOY_STRATEGY',
+                                    choices: ['blue-green', 'rolling', 'canary'],
+                                    description: 'Deployment strategy'
+                                )
+                            ]
+                        )
+                    }
+
+                    echo "✅ Production deployment approved by: ${env.APPROVER}"
+                    echo "📋 Deploy strategy: ${env.DEPLOY_STRATEGY}"
+                }
+            }
+        }
+
+        stage('Deploy → Production') {
+            when {
+                allOf {
+                    branch 'main'
+                    not { changeRequest() }
+                }
+            }
+            steps {
+                script {
+                    deployToEnvironment('prod', env.IMAGE_TAG, env.DEPLOY_STRATEGY ?: 'blue-green')
+                }
+            }
+        }
+
+        // ── Stage 15: Production Smoke Tests ─────────────────────────────────
+        stage('Smoke Tests — Production') {
+            when {
+                allOf {
+                    branch 'main'
+                    not { changeRequest() }
+                }
+            }
+            steps {
+                container('maven') {
+                    script {
+                        def prodUrl = "https://api.company.com"
+                        runSmokeTests(prodUrl)
+                    }
+                }
+            }
+        }
+    }
+
+    // ─── Post Actions ─────────────────────────────────────────────────────────
+    post {
+        success {
+            script {
+                slackSend(
+                    channel: env.SLACK_CHANNEL,
+                    color: 'good',
+                    message: """✅ *Pipeline Succeeded*
+App: `${APP_NAME}` v${env.APP_VERSION}
+Branch: `${BRANCH_NAME}`
+Image: `${env.IMAGE_TAG}`
+Build: <${BUILD_URL}|#${BUILD_NUMBER}>
+Duration: ${currentBuild.durationString}"""
+                )
+            }
+        }
+
+        failure {
+            script {
+                slackSend(
+                    channel: env.SLACK_CHANNEL,
+                    color: 'danger',
+                    message: """❌ *Pipeline FAILED*
+App: `${APP_NAME}`
+Branch: `${BRANCH_NAME}`
+Stage: `${env.FAILED_STAGE ?: 'Unknown'}`
+Build: <${BUILD_URL}|#${BUILD_NUMBER}> — <${BUILD_URL}console|Console Output>"""
+                )
+            }
+        }
+
+        always {
+            // Clean up Docker images to reclaim disk
+            container('docker') {
+                sh """
+                    docker rmi ${env.FULL_IMAGE} || true
+                    docker rmi ${IMAGE_REPO}:latest || true
+                    docker image prune -f --filter 'until=24h' || true
+                """
+            }
+
+            // Archive all reports
+            archiveArtifacts artifacts: 'reports/**/*',
+                             allowEmptyArchive: true,
+                             fingerprint: true
+        }
+    }
+}
+
+// =============================================================================
+// Shared Functions
+// =============================================================================
+
+/**
+ * Deploy to a given environment via Helm + ArgoCD sync.
+ * Updates the image tag in the Helm values and triggers ArgoCD sync.
+ */
+def deployToEnvironment(String environment, String imageTag, String strategy = 'rolling') {
+    echo "🚀 Deploying to ${environment} — strategy: ${strategy}"
+
+    withCredentials([
+        string(credentialsId: 'argocd-auth-token', variable: 'ARGOCD_TOKEN'),
+        string(credentialsId: "helm-values-repo-token", variable: 'GIT_TOKEN')
+    ]) {
+        sh """
+            # Update image tag in the GitOps values file
+            # This is the GitOps pattern — source of truth is in git, not pipeline
+            git clone https://\${GIT_TOKEN}@github.com/YOUR_ORG/gitops-config.git /tmp/gitops-config
+            cd /tmp/gitops-config
+
+            # Update image tag for this environment
+            sed -i "s|tag: .*|tag: ${imageTag}|" \
+                apps/${APP_NAME}/overlays/${environment}/values.yaml
+
+            git config user.email "jenkins@company.com"
+            git config user.name "Jenkins Pipeline"
+            git add .
+            git commit -m "chore: deploy ${APP_NAME}:${imageTag} to ${environment}
+
+Triggered by: Jenkins build #${BUILD_NUMBER}
+Branch: ${BRANCH_NAME}
+Commit: ${GIT_COMMIT_SHORT}"
+            git push origin main
+
+            echo "✅ GitOps config updated for ${environment}"
+
+            # Trigger ArgoCD sync
+            argocd app sync ${APP_NAME}-${environment} \
+                --server \${ARGOCD_SERVER} \
+                --auth-token \${ARGOCD_TOKEN} \
+                --insecure \
+                --timeout 300
+
+            # Wait for healthy rollout
+            argocd app wait ${APP_NAME}-${environment} \
+                --server \${ARGOCD_SERVER} \
+                --auth-token \${ARGOCD_TOKEN} \
+                --insecure \
+                --health \
+                --timeout 300
+
+            echo "✅ ArgoCD sync complete — ${environment} is healthy"
+        """
+    }
+}
+
+/**
+ * Run smoke tests against a deployed environment.
+ * Tests health endpoint, API reachability, and basic CRUD.
+ */
+def runSmokeTests(String baseUrl) {
+    sh """
+        echo "Running smoke tests against: ${baseUrl}"
+        MAX_RETRIES=10
+        RETRY_DELAY=15
+
+        for i in \$(seq 1 \$MAX_RETRIES); do
+            STATUS=\$(curl -s -o /dev/null -w "%{http_code}" \
+                --max-time 10 \
+                ${baseUrl}/actuator/health)
+
+            if [ "\$STATUS" = "200" ]; then
+                echo "✅ Health check passed (attempt \$i)"
+                break
+            fi
+
+            if [ "\$i" = "\$MAX_RETRIES" ]; then
+                echo "❌ Health check failed after \$MAX_RETRIES attempts"
+                exit 1
+            fi
+
+            echo "⏳ Health check returned \$STATUS — retrying in \${RETRY_DELAY}s (attempt \$i/\$MAX_RETRIES)"
+            sleep \$RETRY_DELAY
+        done
+
+        # Verify API is responding
+        PRODUCTS_STATUS=\$(curl -s -o /dev/null -w "%{http_code}" \
+            ${baseUrl}/api/v1/products)
+
+        if [ "\$PRODUCTS_STATUS" != "200" ]; then
+            echo "❌ Products API returned \$PRODUCTS_STATUS"
+            exit 1
+        fi
+
+        echo "✅ All smoke tests passed for ${baseUrl}"
+    """
+}

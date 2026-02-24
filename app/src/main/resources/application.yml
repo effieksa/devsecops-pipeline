@@ -1,0 +1,101 @@
+# =============================================================================
+# Application Configuration
+# Environment-specific values are overridden via:
+#   - Kubernetes ConfigMaps (non-sensitive)
+#   - Kubernetes Secrets / Vault Agent (sensitive)
+#   - Environment variables (12-factor app pattern)
+# =============================================================================
+
+spring:
+  application:
+    name: devsecops-pipeline-api
+
+  # Jackson — consistent JSON serialization
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+      indent-output: false
+    default-property-inclusion: non_null
+
+server:
+  port: 8080
+  # Graceful shutdown — wait for in-flight requests before terminating
+  # Critical for zero-downtime rolling deployments in Kubernetes
+  shutdown: graceful
+
+  # Compress responses > 1KB
+  compression:
+    enabled: true
+    min-response-size: 1024
+    mime-types: application/json,application/xml,text/html
+
+  # Forward headers from load balancer (for correct scheme/host in responses)
+  forward-headers-strategy: framework
+
+# =============================================================================
+# Spring Boot Actuator — Health, Metrics, Info endpoints
+# =============================================================================
+management:
+  endpoints:
+    web:
+      exposure:
+        # Expose health, info, prometheus — restrict others
+        include: health, info, prometheus, metrics
+      base-path: /actuator
+
+  endpoint:
+    health:
+      # Show full health details (restrict to internal IPs in production via ingress)
+      show-details: always
+      show-components: always
+      probes:
+        # Kubernetes liveness/readiness probes
+        # GET /actuator/health/liveness  → liveness probe
+        # GET /actuator/health/readiness → readiness probe
+        enabled: true
+
+  # Prometheus metrics
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+    tags:
+      # These labels appear on every Prometheus metric — enables Grafana filtering
+      application: ${spring.application.name}
+      environment: ${APP_ENV:dev}
+      version: ${APP_VERSION:local}
+
+  # Graceful shutdown timeout — wait up to 30s for in-flight requests
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+
+# =============================================================================
+# Application Info — exposed at /actuator/info
+# =============================================================================
+info:
+  app:
+    name: ${spring.application.name}
+    version: ${APP_VERSION:local}
+    environment: ${APP_ENV:dev}
+  build:
+    # These are populated by Maven build-info plugin at build time
+    artifact: "@project.artifactId@"
+    version: "@project.version@"
+    time: "@build.time@"
+
+# =============================================================================
+# Logging — structured JSON in production, human-readable in dev
+# =============================================================================
+logging:
+  level:
+    root: INFO
+    com.enterprise.api: DEBUG
+    org.springframework.security: WARN
+    # Reduce noise from framework internals
+    org.springframework.web: WARN
+    org.hibernate: WARN
+
+  # Log pattern — structured for Splunk/ELK ingestion
+  # In production, use logback-spring.xml for JSON output
+  pattern:
+    console: "%d{ISO8601} [%thread] %-5level %logger{36} traceId=%X{traceId} spanId=%X{spanId} - %msg%n"

@@ -1,0 +1,142 @@
+# =============================================================================
+# ArgoCD Application — Dev Environment
+# GitOps: ArgoCD watches this repo and auto-syncs to dev on every commit
+# =============================================================================
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: devsecops-pipeline-api-dev
+  namespace: argocd
+  # Cascade delete — removing this Application removes K8s resources too
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  labels:
+    app: devsecops-pipeline-api
+    environment: dev
+    managed-by: argocd
+spec:
+  project: enterprise-apps
+
+  source:
+    repoURL: https://github.com/effieksa/devsecops-pipeline.git
+    targetRevision: HEAD
+    path: helm/devsecops-pipeline
+    helm:
+      valueFiles:
+        - values.yaml
+        - ../../k8s/overlays/dev/values.yaml  # Dev-specific overrides
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: devsecops-dev
+
+  syncPolicy:
+    automated:
+      prune: true         # Remove K8s resources not in Git
+      selfHeal: true      # Re-sync if someone manually changes cluster state
+      allowEmpty: false   # Never sync an empty set of resources
+    syncOptions:
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+      - PruneLast=true    # Prune old resources after new ones are healthy
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m
+
+  # Health check configuration
+  ignoreDifferences:
+    # Ignore HPA replicas managed by autoscaler
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
+
+---
+# =============================================================================
+# ArgoCD Application — Staging Environment
+# Syncs manually (not automated) — triggered by Jenkins after tests pass
+# =============================================================================
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: devsecops-pipeline-api-staging
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  labels:
+    app: devsecops-pipeline-api
+    environment: staging
+spec:
+  project: enterprise-apps
+
+  source:
+    repoURL: https://github.com/effieksa/devsecops-pipeline.git
+    targetRevision: HEAD
+    path: helm/devsecops-pipeline
+    helm:
+      valueFiles:
+        - values.yaml
+        - ../../k8s/overlays/staging/values.yaml
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: devsecops-staging
+
+  syncPolicy:
+    # Manual sync only — triggered by Jenkins pipeline after integration tests pass
+    syncOptions:
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+    retry:
+      limit: 3
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 5m
+
+---
+# =============================================================================
+# ArgoCD Application — Production Environment
+# Manual sync only — requires 2 approvals in Jenkins before ArgoCD sync triggered
+# =============================================================================
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: devsecops-pipeline-api-prod
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  labels:
+    app: devsecops-pipeline-api
+    environment: prod
+spec:
+  project: enterprise-apps
+
+  source:
+    repoURL: https://github.com/effieksa/devsecops-pipeline.git
+    targetRevision: HEAD
+    path: helm/devsecops-pipeline
+    helm:
+      valueFiles:
+        - values.yaml
+        - ../../k8s/overlays/prod/values.yaml
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: devsecops-prod
+
+  syncPolicy:
+    # NO automated sync for production
+    syncOptions:
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+      - ApplyOutOfSyncOnly=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 10m

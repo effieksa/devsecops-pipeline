@@ -1,0 +1,180 @@
+# =============================================================================
+# Helm Chart — Default Values
+# Override per-environment in overlays/{dev,staging,prod}/values.yaml
+# =============================================================================
+
+# ─── Image ───────────────────────────────────────────────────────────────────
+image:
+  repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/devsecops-pipeline-api
+  tag: latest            # Overridden by pipeline with commit SHA
+  pullPolicy: IfNotPresent
+
+imagePullSecrets:
+  - name: ecr-pull-secret
+
+# ─── Replica Count ───────────────────────────────────────────────────────────
+replicaCount: 2          # Minimum for HA — HPA manages scaling above this
+
+# ─── Service ─────────────────────────────────────────────────────────────────
+service:
+  type: ClusterIP        # Exposed via Ingress, not directly
+  port: 80
+  targetPort: 8080
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/path: "/actuator/prometheus"
+    prometheus.io/port: "8080"
+
+# ─── Ingress ─────────────────────────────────────────────────────────────────
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    # Rate limiting — prevent abuse
+    nginx.ingress.kubernetes.io/limit-rps: "100"
+    nginx.ingress.kubernetes.io/limit-connections: "20"
+  hosts:
+    - host: api.company.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: api-tls-cert
+      hosts:
+        - api.company.com
+
+# ─── Resources ───────────────────────────────────────────────────────────────
+resources:
+  requests:
+    cpu: "250m"
+    memory: "512Mi"
+  limits:
+    cpu: "1000m"
+    memory: "1Gi"
+
+# ─── Autoscaling ─────────────────────────────────────────────────────────────
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+# ─── Pod Disruption Budget ───────────────────────────────────────────────────
+# Ensure at least 1 pod is always available during rolling updates
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# ─── Security Context ────────────────────────────────────────────────────────
+# CIS Kubernetes Benchmark controls
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532          # distroless nonroot UID
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault    # Apply default seccomp profile
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true   # Immutable container filesystem
+  runAsNonRoot: true
+  runAsUser: 65532
+  capabilities:
+    drop:
+      - ALL                      # Drop all Linux capabilities
+
+# ─── Liveness & Readiness Probes ─────────────────────────────────────────────
+livenessProbe:
+  httpGet:
+    path: /actuator/health/liveness
+    port: 8080
+  initialDelaySeconds: 30
+  periodSeconds: 10
+  failureThreshold: 3
+  timeoutSeconds: 5
+
+readinessProbe:
+  httpGet:
+    path: /actuator/health/readiness
+    port: 8080
+  initialDelaySeconds: 20
+  periodSeconds: 5
+  failureThreshold: 3
+  timeoutSeconds: 3
+
+# ─── Environment Variables ───────────────────────────────────────────────────
+env:
+  APP_ENV: "prod"
+  SPRING_PROFILES_ACTIVE: "prod"
+  # Secrets injected by Vault Agent (not stored here)
+  # DB_PASSWORD, API_KEYS, etc.
+
+# ─── Volume Mounts (for Vault secrets) ───────────────────────────────────────
+volumeMounts:
+  - name: tmp-dir
+    mountPath: /tmp             # Writable temp dir (readOnlyRootFilesystem=true)
+  - name: vault-secrets
+    mountPath: /vault/secrets
+    readOnly: true
+
+volumes:
+  - name: tmp-dir
+    emptyDir: {}
+  - name: vault-secrets
+    emptyDir:
+      medium: Memory            # In-memory volume for secrets
+
+# ─── Service Account ─────────────────────────────────────────────────────────
+serviceAccount:
+  create: true
+  annotations:
+    # IRSA — IAM role for pod-level AWS permissions (no node IAM role)
+    eks.amazonaws.com/role-arn: "arn:aws:iam::123456789012:role/devsecops-api-irsa"
+
+# ─── Network Policy ──────────────────────────────────────────────────────────
+networkPolicy:
+  enabled: true   # See templates/networkpolicy.yaml
+
+# ─── Vault Agent Injection ───────────────────────────────────────────────────
+vault:
+  enabled: true
+  role: "devsecops-api"
+  secretPath: "secret/data/devsecops-api"
+
+# ─── Pod Annotations ─────────────────────────────────────────────────────────
+podAnnotations:
+  # Vault Agent sidecar injection
+  vault.hashicorp.com/agent-inject: "true"
+  vault.hashicorp.com/role: "devsecops-api"
+  vault.hashicorp.com/agent-inject-secret-app: "secret/data/devsecops-api"
+  vault.hashicorp.com/agent-inject-template-app: |
+    {{- with secret "secret/data/devsecops-api" -}}
+    export DB_PASSWORD="{{ .Data.data.db_password }}"
+    export API_KEY="{{ .Data.data.api_key }}"
+    {{- end }}
+  # Prometheus scraping
+  prometheus.io/scrape: "true"
+  prometheus.io/path: "/actuator/prometheus"
+  prometheus.io/port: "8080"
+
+# ─── Node Selector & Tolerations ─────────────────────────────────────────────
+nodeSelector:
+  kubernetes.io/os: linux
+
+affinity:
+  # Spread pods across AZs for HA
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - devsecops-pipeline-api
+          topologyKey: topology.kubernetes.io/zone
