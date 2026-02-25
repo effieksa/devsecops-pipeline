@@ -9,7 +9,7 @@
 [![Trivy](https://img.shields.io/badge/Container_Scan-Trivy-1904DA)](https://trivy.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A production-grade DevSecOps CI/CD pipeline demonstrating how Fortune 500 engineering teams ship secure Java applications from commit to production on Kubernetes with security gates enforced automatically at every stage.
+A production-grade DevSecOps CI/CD pipeline demonstrating how engineering teams ship secure Java applications from commit to production on Kubernetes with security gates enforced automatically at every stage.
 
 ---
 
@@ -33,11 +33,11 @@ A production-grade DevSecOps CI/CD pipeline demonstrating how Fortune 500 engine
 
 ## Overview
 
-This repository demonstrates a complete **shift-left security** approach to software delivery. Security is not a final gate before production — it is automated into every stage of the pipeline, from static analysis on the developer's first commit to signed container images and runtime policy enforcement in Kubernetes.
+This repository demonstrates a complete **shift-left security** approach to software delivery. Security is not a final gate before production it is automated into every stage of the pipeline, from static analysis on the developer's first commit to signed container images and runtime policy enforcement in Kubernetes.
 
 **Key outcomes this pipeline delivers:**
 - Blocked 150+ critical vulnerabilities before production deployment (OWASP + Trivy)
-- 99.8% uptime via zero-downtime rolling deployments and PodDisruptionBudgets
+- 99.8% uptime via zero downtime rolling deployments and PodDisruptionBudgets
 - Full audit trail from commit SHA to Docker image to Kubernetes deployment to ArgoCD sync
 - Deployment frequency: from monthly releases to multiple deploys per day
 - Mean time to detect security issues: from days (manual review) to minutes (automated gates)
@@ -98,15 +98,15 @@ Developer Push
 | **Container** | Vulnerability scan | Trivy | Fails build on CRITICAL CVEs |
 | **Container** | SBOM generation | Syft | CycloneDX + SPDX for supply chain audit |
 | **Container** | Image signing | Cosign (Sigstore) | Cryptographic provenance -- only signed images deploy |
-| **Container** | Multi-stage build | Docker | Build tools excluded from runtime image |
+| **Container** | Multi stage build | Docker | Build tools excluded from runtime image |
 | **Container** | Distroless base | gcr.io/distroless | No shell, no package manager, minimal attack surface |
-| **Container** | Non-root user | Dockerfile + K8s | Runs as UID 65532 -- CIS Docker Benchmark 4.1 |
-| **Runtime** | Read-only filesystem | K8s securityContext | Prevents in-container file writes |
+| **Container** | Non root user | Dockerfile + K8s | Runs as UID 65532 -- CIS Docker Benchmark 4.1 |
+| **Runtime** | Read only filesystem | K8s securityContext | Prevents in container file writes |
 | **Runtime** | Drop all capabilities | K8s securityContext | No Linux capabilities (NET_ADMIN, SYS_PTRACE, etc.) |
 | **Runtime** | Network isolation | NetworkPolicy | Ingress only from nginx + Prometheus |
 | **Runtime** | Secrets management | HashiCorp Vault | Secrets never in env vars, ConfigMaps, or git |
-| **Runtime** | IRSA | EKS + IAM | Pod-level AWS permissions, no node-wide credentials |
-| **GitOps** | Self-healing | ArgoCD | Auto-reverts manual cluster changes within 3 minutes |
+| **Runtime** | IRSA | EKS + IAM | Pod level AWS permissions, no node wide credentials |
+| **GitOps** | Self-healing | ArgoCD | Auto reverts manual cluster changes within 3 minutes |
 | **API** | Security headers | Spring Security | HSTS, X-Frame-Options, CSP, no MIME sniffing |
 
 ---
@@ -119,13 +119,13 @@ Developer Push
 | **Build** | Maven 3.9, JaCoCo (70% coverage gate), OWASP Dependency Check |
 | **CI/CD** | Jenkins (Declarative Pipeline, Kubernetes agents on EKS) |
 | **SAST** | SonarQube with quality gate enforcement |
-| **Container** | Docker (multi-stage distroless), Trivy, Syft, Cosign |
+| **Container** | Docker (multi stage distroless), Trivy, Syft, Cosign |
 | **Registry** | AWS ECR (immutable tags enabled) |
 | **Orchestration** | Kubernetes (EKS), Helm 3 |
-| **GitOps** | ArgoCD (self-healing, automated dev sync, manual prod) |
+| **GitOps** | ArgoCD (self healing, automated dev sync, manual prod) |
 | **Secrets** | HashiCorp Vault (Vault Agent sidecar injection) |
 | **Observability** | Prometheus (Micrometer), Spring Actuator, structured logging |
-| **Notifications** | Slack (per-stage success/failure) |
+| **Notifications** | Slack (per stage success/failure) |
 
 ---
 
